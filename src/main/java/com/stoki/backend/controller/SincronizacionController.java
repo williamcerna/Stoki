@@ -1,4 +1,3 @@
-
 package com.stoki.backend.controller;
 
 import com.stoki.backend.dto.SincronizacionRequest;
@@ -37,7 +36,6 @@ public class SincronizacionController {
         this.procesadorService = procesadorService;
     }
 
-    // Recibir operaciones del dispositivo móvil
     @PostMapping
     public ResponseEntity<SincronizacionResponse> recibirOperaciones(
             @RequestBody SincronizacionRequest request) {
@@ -58,7 +56,6 @@ public class SincronizacionController {
         return ResponseEntity.ok(response);
     }
 
-    // Consultar operaciones pendientes
     @GetMapping("/pendientes")
     @PreAuthorize("hasRole('ADMINISTRADOR')")
     public ResponseEntity<List<OperacionPendienteResponse>>
@@ -76,7 +73,6 @@ public class SincronizacionController {
         return ResponseEntity.ok(response);
     }
 
-    // Consultar historial de sincronización
     @GetMapping("/historial")
     @PreAuthorize("hasRole('ADMINISTRADOR')")
     public ResponseEntity<List<OperacionSincronizadaResponse>>
@@ -94,12 +90,10 @@ public class SincronizacionController {
         return ResponseEntity.ok(response);
     }
 
-    // Consultar operaciones de un dispositivo
     @GetMapping("/dispositivo/{dispositivoId}")
     @PreAuthorize("hasRole('ADMINISTRADOR')")
     public ResponseEntity<List<OperacionPendienteResponse>>
-    listarPorDispositivo(
-            @PathVariable String dispositivoId) {
+    listarPorDispositivo(@PathVariable String dispositivoId) {
 
         Long empresaId =
                 usuarioActualService.obtenerEmpresaIdActual();
@@ -116,7 +110,6 @@ public class SincronizacionController {
         return ResponseEntity.ok(response);
     }
 
-    // Procesar operaciones pendientes de productos
     @PostMapping("/procesar")
     @PreAuthorize("hasRole('ADMINISTRADOR')")
     public ResponseEntity<Map<String, Object>>
@@ -125,20 +118,22 @@ public class SincronizacionController {
         Long empresaId =
                 usuarioActualService.obtenerEmpresaIdActual();
 
-        int procesadas =
+        List<Map<String, Object>> resultados =
                 procesadorService.procesarProductos(empresaId);
+
+        long procesadas = resultados.stream()
+                .filter(r -> "PROCESADA".equals(r.get("estado")))
+                .count();
 
         return ResponseEntity.ok(
                 Map.of(
-                        "mensaje",
-                        "Procesamiento de sincronización finalizado",
-                        "totalProcesadas",
-                        procesadas
+                        "mensaje", "Procesamiento de sincronización finalizado",
+                        "totalProcesadas", procesadas,
+                        "resultados", resultados
                 )
         );
     }
 
-    // Convertir operación pendiente a respuesta
     private OperacionPendienteResponse convertirPendiente(
             OperacionPendiente operacion) {
 
@@ -156,7 +151,6 @@ public class SincronizacionController {
         );
     }
 
-    // Convertir operación sincronizada a respuesta
     private OperacionSincronizadaResponse convertirHistorial(
             OperacionSincronizada operacion) {
 
@@ -173,7 +167,6 @@ public class SincronizacionController {
         );
     }
 
-    // Respuesta de operaciones pendientes
     public record OperacionPendienteResponse(
             Long id,
             String idOperacion,
@@ -188,7 +181,6 @@ public class SincronizacionController {
     ) {
     }
 
-    // Respuesta del historial
     public record OperacionSincronizadaResponse(
             Long id,
             String idOperacion,

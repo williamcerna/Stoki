@@ -1,5 +1,5 @@
-
 package com.stoki.backend.service;
+
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 import tools.jackson.databind.node.ObjectNode;
@@ -7,7 +7,6 @@ import tools.jackson.databind.node.ObjectNode;
 import com.stoki.backend.entity.OperacionPendiente;
 import com.stoki.backend.entity.OperacionSincronizada;
 import com.stoki.backend.entity.Producto;
-
 import com.stoki.backend.repository.OperacionPendienteRepository;
 import com.stoki.backend.repository.OperacionSincronizadaRepository;
 
@@ -16,7 +15,10 @@ import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 @Service
 public class ProcesadorSincronizacionService {
@@ -33,61 +35,62 @@ public class ProcesadorSincronizacionService {
             ProductoService productoService,
             ObjectMapper objectMapper,
             PlatformTransactionManager transactionManager) {
-
         this.pendienteRepository = pendienteRepository;
         this.sincronizadaRepository = sincronizadaRepository;
         this.productoService = productoService;
         this.objectMapper = objectMapper;
-        this.transactionTemplate =
-                new TransactionTemplate(transactionManager);
+        this.transactionTemplate = new TransactionTemplate(transactionManager);
     }
 
-    public int procesarProductos(Long empresaId) {
-
+    public List<Map<String, Object>> procesarProductos(Long empresaId) {
         List<OperacionPendiente> operaciones =
-                pendienteRepository
-                        .findByEmpresa_IdAndEstadoOrderByFechaRecepcionAsc(
-                                empresaId, "PENDIENTE");
+                pendienteRepository.findByEmpresa_IdAndEstadoOrderByFechaRecepcionAsc(
+                        empresaId, "PENDIENTE");
 
-        int procesadas = 0;
+        List<Map<String, Object>> resultados = new ArrayList<>();
 
         for (OperacionPendiente operacion : operaciones) {
-
             if (!"PRODUCTO".equalsIgnoreCase(operacion.getEntidad())) {
                 continue;
             }
 
             try {
-                transactionTemplate.execute(status -> {
-                    procesarOperacion(operacion.getId(), empresaId);
-                    return null;
-                });
+                Map<String, Object> resultado = transactionTemplate.execute(status ->
+                        procesarOperacion(operacion.getId(), empresaId));
 
-                procesadas++;
-
+                if (resultado != null) {
+                    resultados.add(resultado);
+                }
             } catch (Exception e) {
                 registrarError(operacion.getId(), empresaId, e);
+
+                Map<String, Object> error = new LinkedHashMap<>();
+                error.put("idOperacion", operacion.getIdOperacion());
+                error.put("entidad", "PRODUCTO");
+                error.put("tipoOperacion", operacion.getTipoOperacion());
+                error.put("estado", "ERROR");
+                error.put("mensaje", mensajeSeguro(e));
+
+                resultados.add(error);
             }
         }
 
-        return procesadas;
+        return resultados;
     }
 
-    private void procesarOperacion(Long id, Long empresaId) {
+    private Map<String, Object> procesarOperacion(Long id, Long empresaId) {
+        OperacionPendiente operacion = pendienteRepository.findById(id)
+                .orElseThrow(() ->
+                        new IllegalArgumentException("Operación pendiente no encontrada"));
 
-        OperacionPendiente operacion =
-                pendienteRepository.findById(id)
-                        .orElseThrow(() ->
-                                new IllegalArgumentException(
-                                        "Operación pendiente no encontrada"));
-
-        if (operacion.getEmpresa() == null ||
-                !empresaId.equals(operacion.getEmpresa().getId())) {
+        if (operacion.getEmpresa() == null
+                || !empresaId.equals(operacion.getEmpresa().getId())) {
             throw new IllegalArgumentException(
                     "La operación no pertenece a esta empresa");
         }
 
         JsonNode datos;
+
         try {
             datos = objectMapper.readTree(operacion.getDatosJson());
         } catch (Exception e) {
@@ -95,23 +98,39 @@ public class ProcesadorSincronizacionService {
                     "Los datos JSON del producto no son válidos");
         }
 
-        switch (operacion.getTipoOperacion().toUpperCase()) {
+        String tipo = operacion.getTipoOperacion().toUpperCase();
+        String localId = datos.hasNonNull("localId")
+                ? datos.get("localId").asText()
+                : null;
 
+        Long serverId = null;
+
+        switch (tipo) {
             case "CREAR" -> {
                 Producto producto = convertirProducto(datos);
-                productoService.crearProducto(producto);
+                Producto guardado = productoService.crearProducto(producto);
+
+                if (guardado == null || guardado.getId() == null) {
+                    throw new IllegalStateException(
+                            "El servidor no devolvió el ID del producto creado");
+                }
+
+                serverId = guardado.getId();
             }
 
             case "ACTUALIZAR" -> {
                 Long idProducto = obtenerId(datos);
                 Producto producto = convertirProducto(datos);
-                productoService.actualizarProducto(
-                        idProducto, producto);
+
+                productoService.actualizarProducto(idProducto, producto);
+                serverId = idProducto;
             }
 
             case "ELIMINAR" -> {
                 Long idProducto = obtenerId(datos);
+
                 productoService.eliminarProducto(idProducto);
+                serverId = idProducto;
             }
 
             default -> throw new IllegalArgumentException(
@@ -120,19 +139,35 @@ public class ProcesadorSincronizacionService {
 
         operacion.setEstado("PROCESADA");
         operacion.setFechaProcesamiento(LocalDateTime.now());
-        operacion.setMensajeResultado(
-                "Producto sincronizado correctamente");
+        operacion.setMensajeResultado("Producto sincronizado correctamente");
 
         pendienteRepository.save(operacion);
 
         actualizarHistorial(
                 operacion,
                 "PROCESADA",
-                "Producto sincronizado correctamente");
+                "Producto sincronizado correctamente"
+        );
+
+        Map<String, Object> resultado = new LinkedHashMap<>();
+
+        resultado.put("idOperacion", operacion.getIdOperacion());
+        resultado.put("entidad", "PRODUCTO");
+        resultado.put("tipoOperacion", tipo);
+        resultado.put("estado", "PROCESADA");
+        resultado.put("mensaje", "Producto sincronizado correctamente");
+
+        // Flutter necesita estos dos valores para reemplazar
+        // el ID temporal por el ID definitivo del servidor.
+        if (localId != null && serverId != null) {
+            resultado.put("localId", localId);
+            resultado.put("serverId", serverId);
+        }
+
+        return resultado;
     }
 
     private Producto convertirProducto(JsonNode datos) {
-
         try {
             if (!(datos instanceof ObjectNode)) {
                 throw new IllegalArgumentException(
@@ -141,11 +176,18 @@ public class ProcesadorSincronizacionService {
 
             ObjectNode json = (ObjectNode) datos.deepCopy();
 
+            json.remove("localId");
+            json.remove("pendienteSincronizacion");
+
             if (json.has("categoriaId")) {
                 ObjectNode categoria = objectMapper.createObjectNode();
                 categoria.set("id", json.get("categoriaId"));
                 json.set("categoria", categoria);
                 json.remove("categoriaId");
+            }
+
+            if (json.has("id") && !json.get("id").canConvertToLong()) {
+                json.remove("id");
             }
 
             return objectMapper.treeToValue(json, Producto.class);
@@ -155,48 +197,39 @@ public class ProcesadorSincronizacionService {
                     "No se pudieron interpretar los datos del producto");
         }
     }
+
     private Long obtenerId(JsonNode datos) {
-
-        if (!datos.hasNonNull("id")) {
+        if (!datos.hasNonNull("id")
+                || !datos.get("id").canConvertToLong()) {
             throw new IllegalArgumentException(
-                    "Falta el identificador del producto");
-        }
-
-        if (!datos.get("id").canConvertToLong()) {
-            throw new IllegalArgumentException(
-                    "El identificador del producto no es válido");
+                    "Falta un identificador válido del producto");
         }
 
         return datos.get("id").asLong();
     }
 
-    private void registrarError(
-            Long id,
-            Long empresaId,
-            Exception error) {
-
+    private void registrarError(Long id, Long empresaId, Exception error) {
         transactionTemplate.executeWithoutResult(status -> {
-
             OperacionPendiente operacion =
                     pendienteRepository.findById(id).orElse(null);
 
-            if (operacion == null ||
-                    operacion.getEmpresa() == null ||
-                    !empresaId.equals(operacion.getEmpresa().getId())) {
+            if (operacion == null
+                    || operacion.getEmpresa() == null
+                    || !empresaId.equals(operacion.getEmpresa().getId())) {
                 return;
             }
 
             operacion.setEstado("ERROR");
             operacion.setFechaProcesamiento(LocalDateTime.now());
-            operacion.setMensajeResultado(
-                    mensajeSeguro(error));
+            operacion.setMensajeResultado(mensajeSeguro(error));
 
             pendienteRepository.save(operacion);
 
             actualizarHistorial(
                     operacion,
                     "ERROR",
-                    mensajeSeguro(error));
+                    mensajeSeguro(error)
+            );
         });
     }
 
