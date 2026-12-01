@@ -1,4 +1,3 @@
-
 package com.stoki.backend.repository;
 
 import com.stoki.backend.entity.Pago;
@@ -11,6 +10,12 @@ import org.springframework.stereotype.Repository;
 import java.math.BigDecimal;
 import java.util.List;
 import java.util.Optional;
+
+
+import com.stoki.backend.entity.Pago;
+import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.query.Param;
+import java.math.BigDecimal;
 
 @Repository
 public interface PagoRepository extends JpaRepository<Pago, Long> {
@@ -61,7 +66,18 @@ public interface PagoRepository extends JpaRepository<Pago, Long> {
             Long empresaId,
             String metodoPago
     );
-
+    @Query("""
+    SELECT COALESCE(SUM(p.monto), 0)
+    FROM Pago p
+    WHERE p.caja.id = :cajaId
+      AND p.empresa.id = :empresaId
+      AND UPPER(p.metodoPago) = 'EFECTIVO'
+      AND UPPER(p.estado) = 'CONFIRMADO'
+    """)
+    BigDecimal sumarPagosEfectivoPorCaja(
+            @Param("cajaId") Long cajaId,
+            @Param("empresaId") Long empresaId
+    );
     // Sumar pagos confirmados de una factura
     @Query("""
         SELECT COALESCE(SUM(p.monto), 0)

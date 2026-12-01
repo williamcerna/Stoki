@@ -1,3 +1,4 @@
+
 package com.stoki.backend.controller;
 
 import com.stoki.backend.dto.SincronizacionRequest;
@@ -122,14 +123,18 @@ public class SincronizacionController {
                 procesadorService.procesarProductos(empresaId);
 
         long procesadas = resultados.stream()
-                .filter(r -> "PROCESADA".equals(r.get("estado")))
+                .filter(r ->
+                        "PROCESADA".equals(r.get("estado")))
                 .count();
 
         return ResponseEntity.ok(
                 Map.of(
-                        "mensaje", "Procesamiento de sincronización finalizado",
-                        "totalProcesadas", procesadas,
-                        "resultados", resultados
+                        "mensaje",
+                        "Procesamiento de sincronización finalizado",
+                        "totalProcesadas",
+                        procesadas,
+                        "resultados",
+                        resultados
                 )
         );
     }

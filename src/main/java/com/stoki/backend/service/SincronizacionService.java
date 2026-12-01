@@ -1,415 +1,422 @@
+
 package com.stoki.backend.service;
 
+import com.stoki.backend.dto.SincronizacionRequest;
+import com.stoki.backend.dto.SincronizacionResponse;
+
+import com.stoki.backend.entity.Dispositivo;
+import com.stoki.backend.entity.Empresa;
+import com.stoki.backend.entity.Usuario;
 import com.stoki.backend.entity.OperacionPendiente;
 import com.stoki.backend.entity.OperacionSincronizada;
-import com.stoki.backend.entity.Producto;
 
+import com.stoki.backend.repository.DispositivoRepository;
+import com.stoki.backend.repository.EmpresaRepository;
+import com.stoki.backend.repository.UsuarioRepository;
 import com.stoki.backend.repository.OperacionPendienteRepository;
 import com.stoki.backend.repository.OperacionSincronizadaRepository;
 
+import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.PlatformTransactionManager;
-import org.springframework.transaction.support.TransactionTemplate;
-
-import tools.jackson.databind.JsonNode;
-import tools.jackson.databind.ObjectMapper;
-import tools.jackson.databind.node.ObjectNode;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.server.ResponseStatusException;
 
 import java.time.LocalDateTime;
 import java.util.ArrayList;
-import java.util.LinkedHashMap;
+import java.util.HashSet;
 import java.util.List;
-import java.util.Map;
+import java.util.Locale;
+import java.util.Set;
+import java.util.UUID;
 
 @Service
-public class ProcesadorSincronizacionService {
+@Transactional
+public class SincronizacionService {
 
     private final OperacionPendienteRepository pendienteRepository;
     private final OperacionSincronizadaRepository sincronizadaRepository;
-    private final ProductoService productoService;
-    private final ObjectMapper objectMapper;
-    private final TransactionTemplate transactionTemplate;
+    private final EmpresaRepository empresaRepository;
+    private final UsuarioRepository usuarioRepository;
+    private final DispositivoRepository dispositivoRepository;
 
-    public ProcesadorSincronizacionService(
+    private static final int MAX_OPERACIONES = 100;
+
+    private static final Set<String> ENTIDADES_PERMITIDAS = Set.of(
+            "PRODUCTO",
+            "CATEGORIA",
+            "CLIENTE",
+            "FACTURA",
+            "DETALLE_FACTURA",
+            "MOVIMIENTO_INVENTARIO",
+            "CAJA",
+            "MOVIMIENTO_CAJA",
+            "PAGO"
+    );
+
+    private static final Set<String> TIPOS_PERMITIDOS = Set.of(
+            "CREAR",
+            "ACTUALIZAR",
+            "ELIMINAR"
+    );
+
+    public SincronizacionService(
             OperacionPendienteRepository pendienteRepository,
             OperacionSincronizadaRepository sincronizadaRepository,
-            ProductoService productoService,
-            ObjectMapper objectMapper,
-            PlatformTransactionManager transactionManager) {
+            EmpresaRepository empresaRepository,
+            UsuarioRepository usuarioRepository,
+            DispositivoRepository dispositivoRepository) {
 
         this.pendienteRepository = pendienteRepository;
         this.sincronizadaRepository = sincronizadaRepository;
-        this.productoService = productoService;
-        this.objectMapper = objectMapper;
-        this.transactionTemplate =
-                new TransactionTemplate(transactionManager);
+        this.empresaRepository = empresaRepository;
+        this.usuarioRepository = usuarioRepository;
+        this.dispositivoRepository = dispositivoRepository;
     }
 
-    public List<Map<String, Object>> procesarProductos(Long empresaId) {
+    public SincronizacionResponse recibirOperaciones(
+            SincronizacionRequest request,
+            Long empresaId,
+            Long usuarioId) {
 
-        List<OperacionPendiente> operaciones =
-                pendienteRepository
-                        .findByEmpresa_IdAndEstadoOrderByFechaRecepcionAsc(
-                                empresaId,
-                                "PENDIENTE"
-                        );
+        validarSolicitud(request);
 
-        List<Map<String, Object>> resultados = new ArrayList<>();
+        Empresa empresa = empresaRepository.findById(empresaId)
+                .orElseThrow(() -> new ResponseStatusException(
+                        HttpStatus.NOT_FOUND,
+                        "Empresa no encontrada"
+                ));
 
-        for (OperacionPendiente operacion : operaciones) {
+        if (!"ACTIVA".equalsIgnoreCase(empresa.getEstado())) {
+            throw new ResponseStatusException(
+                    HttpStatus.FORBIDDEN,
+                    "La empresa está inactiva"
+            );
+        }
 
-            if (!"PRODUCTO".equalsIgnoreCase(operacion.getEntidad())) {
-                continue;
-            }
+        Usuario usuario = usuarioRepository.findById(usuarioId)
+                .orElseThrow(() -> new ResponseStatusException(
+                        HttpStatus.NOT_FOUND,
+                        "Usuario no encontrado"
+                ));
+
+        if (usuario.getEmpresa() == null ||
+                !usuario.getEmpresa().getId().equals(empresaId)) {
+
+            throw new ResponseStatusException(
+                    HttpStatus.FORBIDDEN,
+                    "El usuario no pertenece a esta empresa"
+            );
+        }
+
+        if (!"ACTIVO".equalsIgnoreCase(usuario.getEstado())) {
+            throw new ResponseStatusException(
+                    HttpStatus.FORBIDDEN,
+                    "El usuario está inactivo"
+            );
+        }
+
+        if (usuario.getRol() == null ||
+                !Boolean.TRUE.equals(usuario.getRol().getActivo())) {
+
+            throw new ResponseStatusException(
+                    HttpStatus.FORBIDDEN,
+                    "El rol del usuario está inactivo"
+            );
+        }
+
+        String dispositivoId;
+
+        try {
+            dispositivoId = UUID.fromString(
+                    request.dispositivoId().trim()
+            ).toString();
+
+        } catch (IllegalArgumentException e) {
+            throw new ResponseStatusException(
+                    HttpStatus.BAD_REQUEST,
+                    "El identificador del dispositivo debe ser un UUID válido"
+            );
+        }
+
+        Dispositivo dispositivo = dispositivoRepository
+                .findByIdentificadorAndEmpresa_Id(
+                        dispositivoId,
+                        empresaId
+                )
+                .orElseThrow(() -> new ResponseStatusException(
+                        HttpStatus.FORBIDDEN,
+                        "El dispositivo no está registrado en esta empresa"
+                ));
+
+        if (!"ACTIVO".equalsIgnoreCase(dispositivo.getEstado())) {
+            throw new ResponseStatusException(
+                    HttpStatus.FORBIDDEN,
+                    "El dispositivo está bloqueado"
+            );
+        }
+
+        int recibidas = request.operaciones().size();
+        int pendientes = 0;
+        int duplicadas = 0;
+        int rechazadas = 0;
+
+        Set<String> operacionesDelLote = new HashSet<>();
+
+        List<SincronizacionResponse.OperacionResultado> resultados =
+                new ArrayList<>();
+
+        for (SincronizacionRequest.OperacionRequest operacion
+                : request.operaciones()) {
+
+            String idOperacion = null;
+
+            String entidad = operacion != null
+                    ? normalizar(operacion.entidad())
+                    : null;
 
             try {
+                validarOperacion(operacion);
 
-                Map<String, Object> resultado =
-                        transactionTemplate.execute(status ->
-                                procesarOperacion(
-                                        operacion.getId(),
-                                        empresaId
-                                )
-                        );
+                idOperacion = UUID.fromString(
+                        operacion.idOperacion().trim()
+                ).toString();
 
-                if (resultado != null) {
-                    resultados.add(resultado);
+                entidad = normalizar(operacion.entidad());
+
+                String tipo = normalizar(
+                        operacion.tipoOperacion()
+                );
+
+                if (!operacionesDelLote.add(idOperacion)) {
+                    duplicadas++;
+
+                    resultados.add(
+                            new SincronizacionResponse.OperacionResultado(
+                                    idOperacion,
+                                    entidad,
+                                    "DUPLICADA",
+                                    "La operación aparece repetida en el lote"
+                            )
+                    );
+
+                    continue;
                 }
 
-            } catch (Exception e) {
+                if (sincronizadaRepository
+                        .existsByEmpresa_IdAndIdOperacion(
+                                empresaId,
+                                idOperacion)) {
 
-                registrarError(
-                        operacion.getId(),
-                        empresaId,
-                        e
+                    duplicadas++;
+
+                    resultados.add(
+                            new SincronizacionResponse.OperacionResultado(
+                                    idOperacion,
+                                    entidad,
+                                    "DUPLICADA",
+                                    "La operación ya fue recibida por el servidor"
+                            )
+                    );
+
+                    continue;
+                }
+
+                OperacionPendiente pendiente =
+                        new OperacionPendiente();
+
+                pendiente.setIdOperacion(idOperacion);
+                pendiente.setDispositivoId(dispositivoId);
+                pendiente.setEntidad(entidad);
+                pendiente.setTipoOperacion(tipo);
+                pendiente.setDatosJson(operacion.datos().toString());
+                pendiente.setFechaCliente(operacion.fechaCliente());
+                pendiente.setEstado("PENDIENTE");
+                pendiente.setEmpresa(empresa);
+                pendiente.setUsuario(usuario);
+
+                pendienteRepository.save(pendiente);
+
+                OperacionSincronizada historial =
+                        new OperacionSincronizada();
+
+                historial.setIdOperacion(idOperacion);
+                historial.setDispositivoId(dispositivoId);
+                historial.setEntidad(entidad);
+                historial.setTipoOperacion(tipo);
+                historial.setFechaCliente(operacion.fechaCliente());
+                historial.setEstado("PENDIENTE");
+
+                historial.setMensajeResultado(
+                        "Operación almacenada y pendiente de procesamiento"
                 );
+
+                historial.setEmpresa(empresa);
+                historial.setUsuario(usuario);
+
+                sincronizadaRepository.save(historial);
+
+                pendientes++;
 
                 resultados.add(
-                        crearResultadoError(operacion, e)
+                        new SincronizacionResponse.OperacionResultado(
+                                idOperacion,
+                                entidad,
+                                "PENDIENTE",
+                                "Operación recibida correctamente"
+                        )
+                );
+
+            } catch (IllegalArgumentException |
+                     NullPointerException e) {
+
+                rechazadas++;
+
+                resultados.add(
+                        new SincronizacionResponse.OperacionResultado(
+                                idOperacion,
+                                entidad,
+                                "RECHAZADA",
+                                "El identificador o los datos de la operación no son válidos"
+                        )
                 );
             }
         }
 
-        return resultados;
+        return new SincronizacionResponse(
+                dispositivoId,
+                LocalDateTime.now(),
+                recibidas,
+                0,
+                pendientes,
+                duplicadas,
+                rechazadas,
+                resultados
+        );
     }
 
-    private Map<String, Object> procesarOperacion(
-            Long id,
+    @Transactional(readOnly = true)
+    public List<OperacionPendiente> listarPendientes(
             Long empresaId) {
 
-        OperacionPendiente operacion =
-                pendienteRepository.findById(id)
-                        .orElseThrow(() ->
-                                new IllegalArgumentException(
-                                        "Operación pendiente no encontrada"
-                                )
-                        );
+        verificarEmpresa(empresaId);
 
-        if (operacion.getEmpresa() == null ||
-                !empresaId.equals(operacion.getEmpresa().getId())) {
-
-            throw new IllegalArgumentException(
-                    "La operación no pertenece a esta empresa"
-            );
-        }
-
-        JsonNode datos;
-
-        try {
-            datos = objectMapper.readTree(
-                    operacion.getDatosJson()
-            );
-        } catch (Exception e) {
-            throw new IllegalArgumentException(
-                    "Los datos JSON del producto no son válidos"
-            );
-        }
-
-        String localId = obtenerLocalId(datos);
-        Long serverId = null;
-
-        switch (operacion.getTipoOperacion().toUpperCase()) {
-
-            case "CREAR" -> {
-
-                Producto producto = convertirProducto(datos);
-
-                // Crear producto en PostgreSQL y recuperar
-                // el identificador generado por el servidor.
-                Producto productoCreado =
-                        productoService.crearProducto(producto);
-
-                serverId = productoCreado.getId();
-
-                if (serverId == null) {
-                    throw new IllegalStateException(
-                            "No se obtuvo el ID del producto creado"
-                    );
-                }
-
-                // Conservar el mapeo localId -> serverId.
-                ObjectNode datosActualizados =
-                        (ObjectNode) datos.deepCopy();
-
-                datosActualizados.put("serverId", serverId);
-
-                operacion.setDatosJson(
-                        datosActualizados.toString()
+        return pendienteRepository
+                .findByEmpresa_IdAndEstadoOrderByFechaRecepcionAsc(
+                        empresaId,
+                        "PENDIENTE"
                 );
-            }
-
-            case "ACTUALIZAR" -> {
-
-                serverId = obtenerId(datos);
-
-                Producto producto = convertirProducto(datos);
-
-                productoService.actualizarProducto(
-                        serverId,
-                        producto
-                );
-            }
-
-            case "ELIMINAR" -> {
-
-                serverId = obtenerId(datos);
-
-                productoService.eliminarProducto(serverId);
-            }
-
-            default -> throw new IllegalArgumentException(
-                    "Tipo de operación no soportado"
-            );
-        }
-
-        operacion.setEstado("PROCESADA");
-        operacion.setFechaProcesamiento(LocalDateTime.now());
-
-        operacion.setMensajeResultado(
-                "Producto sincronizado correctamente"
-        );
-
-        pendienteRepository.save(operacion);
-
-        actualizarHistorial(
-                operacion,
-                "PROCESADA",
-                "Producto sincronizado correctamente"
-        );
-
-        return crearResultado(
-                operacion,
-                localId,
-                serverId,
-                "PROCESADA",
-                "Producto sincronizado correctamente"
-        );
     }
 
-    private Producto convertirProducto(JsonNode datos) {
+    @Transactional(readOnly = true)
+    public List<OperacionSincronizada> listarHistorial(
+            Long empresaId) {
 
-        try {
+        verificarEmpresa(empresaId);
 
-            if (!(datos instanceof ObjectNode)) {
-                throw new IllegalArgumentException(
-                        "Los datos del producto deben ser un objeto JSON"
-                );
-            }
-
-            ObjectNode json =
-                    (ObjectNode) datos.deepCopy();
-
-            // Eliminar campos internos de sincronización.
-            json.remove("localId");
-            json.remove("serverId");
-            json.remove("pendienteSincronizacion");
-
-            // Convertir categoriaId al objeto Categoria
-            // que espera la entidad Producto.
-            if (json.has("categoriaId")) {
-
-                ObjectNode categoria =
-                        objectMapper.createObjectNode();
-
-                categoria.set(
-                        "id",
-                        json.get("categoriaId")
-                );
-
-                json.set("categoria", categoria);
-                json.remove("categoriaId");
-            }
-
-            return objectMapper.treeToValue(
-                    json,
-                    Producto.class
-            );
-
-        } catch (Exception e) {
-
-            throw new IllegalArgumentException(
-                    "No se pudieron interpretar los datos del producto"
-            );
-        }
+        return sincronizadaRepository
+                .findByEmpresa_IdOrderByFechaServidorDesc(empresaId);
     }
 
-    private Long obtenerId(JsonNode datos) {
-
-        if (!datos.hasNonNull("id")) {
-            throw new IllegalArgumentException(
-                    "Falta el identificador del producto"
-            );
-        }
-
-        if (!datos.get("id").canConvertToLong()) {
-            throw new IllegalArgumentException(
-                    "El identificador del producto no es válido"
-            );
-        }
-
-        return datos.get("id").asLong();
-    }
-
-    private String obtenerLocalId(JsonNode datos) {
-
-        if (datos != null && datos.hasNonNull("localId")) {
-            return datos.get("localId").asText();
-        }
-
-        return null;
-    }
-
-    private Map<String, Object> crearResultado(
-            OperacionPendiente operacion,
-            String localId,
-            Long serverId,
-            String estado,
-            String mensaje) {
-
-        Map<String, Object> resultado =
-                new LinkedHashMap<>();
-
-        resultado.put(
-                "idOperacion",
-                operacion.getIdOperacion()
-        );
-
-        resultado.put(
-                "entidad",
-                operacion.getEntidad()
-        );
-
-        resultado.put(
-                "tipoOperacion",
-                operacion.getTipoOperacion()
-        );
-
-        resultado.put("localId", localId);
-        resultado.put("serverId", serverId);
-        resultado.put("estado", estado);
-        resultado.put("mensaje", mensaje);
-
-        return resultado;
-    }
-
-    private Map<String, Object> crearResultadoError(
-            OperacionPendiente operacion,
-            Exception error) {
-
-        String localId = null;
-
-        try {
-
-            JsonNode datos =
-                    objectMapper.readTree(
-                            operacion.getDatosJson()
-                    );
-
-            localId = obtenerLocalId(datos);
-
-        } catch (Exception ignored) {
-            // Se conserva el resultado de error.
-        }
-
-        return crearResultado(
-                operacion,
-                localId,
-                null,
-                "ERROR",
-                mensajeSeguro(error)
-        );
-    }
-
-    private void registrarError(
-            Long id,
+    @Transactional(readOnly = true)
+    public List<OperacionPendiente> listarPorDispositivo(
             Long empresaId,
-            Exception error) {
+            String dispositivoId) {
 
-        transactionTemplate.executeWithoutResult(status -> {
+        verificarEmpresa(empresaId);
 
-            OperacionPendiente operacion =
-                    pendienteRepository.findById(id).orElse(null);
-
-            if (operacion == null ||
-                    operacion.getEmpresa() == null ||
-                    !empresaId.equals(operacion.getEmpresa().getId())) {
-
-                return;
-            }
-
-            operacion.setEstado("ERROR");
-
-            operacion.setFechaProcesamiento(
-                    LocalDateTime.now()
+        if (dispositivoId == null || dispositivoId.isBlank()) {
+            throw new ResponseStatusException(
+                    HttpStatus.BAD_REQUEST,
+                    "El identificador del dispositivo es obligatorio"
             );
-
-            operacion.setMensajeResultado(
-                    mensajeSeguro(error)
-            );
-
-            pendienteRepository.save(operacion);
-
-            actualizarHistorial(
-                    operacion,
-                    "ERROR",
-                    mensajeSeguro(error)
-            );
-        });
-    }
-
-    private void actualizarHistorial(
-            OperacionPendiente operacion,
-            String estado,
-            String mensaje) {
-
-        OperacionSincronizada historial =
-                sincronizadaRepository
-                        .findByEmpresa_IdAndIdOperacion(
-                                operacion.getEmpresa().getId(),
-                                operacion.getIdOperacion()
-                        )
-                        .orElseThrow(() ->
-                                new IllegalStateException(
-                                        "No se encontró el historial"
-                                )
-                        );
-
-        historial.setEstado(estado);
-        historial.setMensajeResultado(mensaje);
-
-        sincronizadaRepository.save(historial);
-    }
-
-    private String mensajeSeguro(Exception error) {
-
-        String mensaje = error.getMessage();
-
-        if (mensaje == null || mensaje.isBlank()) {
-            return "No fue posible procesar la operación";
         }
 
-        return mensaje.length() > 500
-                ? mensaje.substring(0, 500)
-                : mensaje;
+        return pendienteRepository
+                .findByEmpresa_IdAndDispositivoIdOrderByFechaRecepcionDesc(
+                        empresaId,
+                        dispositivoId.trim()
+                );
+    }
+
+    private void validarSolicitud(SincronizacionRequest request) {
+
+        if (request == null ||
+                request.dispositivoId() == null ||
+                request.dispositivoId().isBlank() ||
+                request.operaciones() == null ||
+                request.operaciones().isEmpty()) {
+
+            throw new ResponseStatusException(
+                    HttpStatus.BAD_REQUEST,
+                    "Debe proporcionar el dispositivo y las operaciones"
+            );
+        }
+
+        if (request.dispositivoId().trim().length() > 100) {
+            throw new ResponseStatusException(
+                    HttpStatus.BAD_REQUEST,
+                    "Identificador de dispositivo demasiado largo"
+            );
+        }
+
+        if (request.operaciones().size() > MAX_OPERACIONES) {
+            throw new ResponseStatusException(
+                    HttpStatus.BAD_REQUEST,
+                    "No se permiten más de 100 operaciones por solicitud"
+            );
+        }
+    }
+
+    private void validarOperacion(
+            SincronizacionRequest.OperacionRequest operacion) {
+
+        if (operacion == null ||
+                operacion.idOperacion() == null ||
+                operacion.entidad() == null ||
+                operacion.tipoOperacion() == null ||
+                operacion.datos() == null ||
+                operacion.datos().isNull() ||
+                operacion.datos().isMissingNode()) {
+
+            throw new IllegalArgumentException(
+                    "La operación contiene datos obligatorios vacíos"
+            );
+        }
+
+        UUID.fromString(operacion.idOperacion().trim());
+
+        String entidad = normalizar(operacion.entidad());
+        String tipo = normalizar(operacion.tipoOperacion());
+
+        if (!ENTIDADES_PERMITIDAS.contains(entidad)) {
+            throw new IllegalArgumentException("Entidad no permitida");
+        }
+
+        if (!TIPOS_PERMITIDOS.contains(tipo)) {
+            throw new IllegalArgumentException(
+                    "Tipo de operación no permitido"
+            );
+        }
+    }
+
+    private String normalizar(String valor) {
+
+        if (valor == null) {
+            return null;
+        }
+
+        return valor.trim().toUpperCase(Locale.ROOT);
+    }
+
+    private void verificarEmpresa(Long empresaId) {
+
+        if (empresaId == null ||
+                !empresaRepository.existsById(empresaId)) {
+
+            throw new ResponseStatusException(
+                    HttpStatus.NOT_FOUND,
+                    "Empresa no encontrada"
+            );
+        }
     }
 }
