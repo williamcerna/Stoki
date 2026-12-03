@@ -22,6 +22,19 @@ public interface FacturaRepository extends JpaRepository<Factura, Long> {
 
     long countByEmpresa_Id(Long empresaId);
 
+    // Estadísticas de facturas agrupadas por cliente para la empresa.
+    // Devuelve: [clienteId, cantidadFacturas, sumaTotalFacturado]
+    @Query("""
+        SELECT f.cliente.id, COUNT(f), COALESCE(SUM(f.total), 0)
+        FROM Factura f
+        WHERE f.empresa.id = :empresaId
+          AND f.cliente IS NOT NULL
+        GROUP BY f.cliente.id
+        """)
+    List<Object[]> obtenerResumenComprasPorCliente(
+            @Param("empresaId") Long empresaId
+    );
+
     @Query("""
         SELECT COUNT(f), COALESCE(SUM(f.total), 0)
         FROM Factura f
@@ -35,17 +48,17 @@ public interface FacturaRepository extends JpaRepository<Factura, Long> {
             @Param("empresaId") Long empresaId
     );
 
-
     @Query("""
-    SELECT f
-    FROM Factura f
-    LEFT JOIN FETCH f.cliente
-    LEFT JOIN FETCH f.empresa
-    WHERE f.id = :facturaId
-      AND f.empresa.id = :empresaId
-    """)
+        SELECT f
+        FROM Factura f
+        LEFT JOIN FETCH f.cliente
+        LEFT JOIN FETCH f.empresa
+        WHERE f.id = :facturaId
+          AND f.empresa.id = :empresaId
+        """)
     Optional<Factura> buscarPorIdYEmpresaParaPago(
             @Param("facturaId") Long facturaId,
             @Param("empresaId") Long empresaId
     );
 }
+

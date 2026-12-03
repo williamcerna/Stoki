@@ -1,8 +1,8 @@
-
 package com.stoki.backend.controller;
 
 import com.stoki.backend.entity.Cliente;
 import com.stoki.backend.service.ClienteService;
+import com.stoki.backend.service.ClienteService.ResumenCompras;
 import com.stoki.backend.service.UsuarioActualService;
 
 import org.springframework.http.HttpStatus;
@@ -10,7 +10,9 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.*;
 
+import java.math.BigDecimal;
 import java.util.List;
+import java.util.Map;
 
 @RestController
 @RequestMapping("/api/clientes")
@@ -24,168 +26,119 @@ public class ClienteController {
     public ClienteController(
             ClienteService clienteService,
             UsuarioActualService usuarioActualService) {
-
         this.clienteService = clienteService;
         this.usuarioActualService = usuarioActualService;
     }
 
-    // ==========================================
-    // LISTAR CLIENTES
-    // ==========================================
-
     @GetMapping
     public ResponseEntity<List<ClienteResponse>> listarClientes() {
+        Long empresaId = usuarioActualService.obtenerEmpresaIdActual();
+        Map<Long, ResumenCompras> resumen =
+                clienteService.obtenerResumenComprasClientes();
 
-        Long empresaId =
-                usuarioActualService.obtenerEmpresaIdActual();
-
-        List<ClienteResponse> clientes =
-                clienteService.listarClientes()
-                        .stream()
-                        .map(cliente ->
-                                convertirRespuesta(cliente, empresaId))
-                        .toList();
+        List<ClienteResponse> clientes = clienteService.listarClientes()
+                .stream()
+                .map(cliente -> convertirRespuesta(cliente, empresaId, resumen))
+                .toList();
 
         return ResponseEntity.ok(clientes);
     }
 
-    // ==========================================
-    // CONSULTAR CLIENTE POR ID
-    // ==========================================
-
     @GetMapping("/{id}")
-    public ResponseEntity<ClienteResponse> obtenerCliente(
-            @PathVariable Long id) {
-
-        Long empresaId =
-                usuarioActualService.obtenerEmpresaIdActual();
+    public ResponseEntity<ClienteResponse> obtenerCliente(@PathVariable Long id) {
+        Long empresaId = usuarioActualService.obtenerEmpresaIdActual();
+        Map<Long, ResumenCompras> resumen =
+                clienteService.obtenerResumenComprasClientes();
 
         Cliente cliente = clienteService.obtenerPorId(id);
-
-        return ResponseEntity.ok(
-                convertirRespuesta(cliente, empresaId)
-        );
+        return ResponseEntity.ok(convertirRespuesta(cliente, empresaId, resumen));
     }
-
-    // ==========================================
-    // BUSCAR CLIENTES POR NOMBRE
-    // ==========================================
 
     @GetMapping("/buscar")
     public ResponseEntity<List<ClienteResponse>> buscarClientes(
             @RequestParam String nombre) {
+        Long empresaId = usuarioActualService.obtenerEmpresaIdActual();
+        Map<Long, ResumenCompras> resumen =
+                clienteService.obtenerResumenComprasClientes();
 
-        Long empresaId =
-                usuarioActualService.obtenerEmpresaIdActual();
-
-        List<ClienteResponse> clientes =
-                clienteService.buscarPorNombre(nombre)
-                        .stream()
-                        .map(cliente ->
-                                convertirRespuesta(cliente, empresaId))
-                        .toList();
+        List<ClienteResponse> clientes = clienteService.buscarPorNombre(nombre)
+                .stream()
+                .map(cliente -> convertirRespuesta(cliente, empresaId, resumen))
+                .toList();
 
         return ResponseEntity.ok(clientes);
     }
-
-    // ==========================================
-    // REGISTRAR CLIENTE
-    // ==========================================
 
     @PostMapping
     @PreAuthorize("hasRole('ADMINISTRADOR')")
     public ResponseEntity<ClienteResponse> crearCliente(
             @RequestBody ClienteRequest request) {
-
         Cliente datos = new Cliente();
-
         datos.setNombre(request.nombre());
         datos.setTelefono(request.telefono());
 
-        Cliente nuevoCliente =
-                clienteService.crearCliente(datos);
+        Cliente nuevoCliente = clienteService.crearCliente(datos);
+        Long empresaId = usuarioActualService.obtenerEmpresaIdActual();
 
-        Long empresaId =
-                usuarioActualService.obtenerEmpresaIdActual();
-
-        return ResponseEntity
-                .status(HttpStatus.CREATED)
-                .body(convertirRespuesta(nuevoCliente, empresaId));
+        return ResponseEntity.status(HttpStatus.CREATED)
+                .body(convertirRespuesta(
+                        nuevoCliente, empresaId,
+                        clienteService.obtenerResumenComprasClientes()));
     }
-
-    // ==========================================
-    // ACTUALIZAR CLIENTE
-    // ==========================================
 
     @PutMapping("/{id}")
     @PreAuthorize("hasRole('ADMINISTRADOR')")
     public ResponseEntity<ClienteResponse> actualizarCliente(
             @PathVariable Long id,
             @RequestBody ClienteRequest request) {
-
         Cliente datos = new Cliente();
-
         datos.setNombre(request.nombre());
         datos.setTelefono(request.telefono());
 
-        Cliente actualizado =
-                clienteService.actualizarCliente(id, datos);
+        Cliente actualizado = clienteService.actualizarCliente(id, datos);
+        Long empresaId = usuarioActualService.obtenerEmpresaIdActual();
 
-        Long empresaId =
-                usuarioActualService.obtenerEmpresaIdActual();
-
-        return ResponseEntity.ok(
-                convertirRespuesta(actualizado, empresaId)
-        );
+        return ResponseEntity.ok(convertirRespuesta(
+                actualizado, empresaId,
+                clienteService.obtenerResumenComprasClientes()));
     }
-
-    // ==========================================
-    // ELIMINAR CLIENTE
-    // ==========================================
 
     @DeleteMapping("/{id}")
     @PreAuthorize("hasRole('ADMINISTRADOR')")
-    public ResponseEntity<Void> eliminarCliente(
-            @PathVariable Long id) {
-
+    public ResponseEntity<Void> eliminarCliente(@PathVariable Long id) {
         clienteService.eliminarCliente(id);
-
         return ResponseEntity.noContent().build();
     }
 
-    // ==========================================
-    // CONVERTIR ENTIDAD A DTO
-    // ==========================================
-
     private ClienteResponse convertirRespuesta(
             Cliente cliente,
-            Long empresaId) {
+            Long empresaId,
+            Map<Long, ResumenCompras> resumen) {
+
+        ResumenCompras datos = resumen.get(cliente.getId());
+        long cantidad = datos != null ? datos.cantidadCompras() : 0L;
+        BigDecimal total = datos != null
+                ? datos.totalComprado()
+                : BigDecimal.ZERO;
 
         return new ClienteResponse(
                 cliente.getId(),
                 cliente.getNombre(),
                 cliente.getTelefono(),
-                empresaId
+                empresaId,
+                cantidad,
+                total
         );
     }
 
-    // ==========================================
-    // SOLICITUD DE CLIENTE
-    // ==========================================
-
-    public record ClienteRequest(
-            String nombre,
-            String telefono
-    ) {}
-
-    // ==========================================
-    // RESPUESTA DE CLIENTE
-    // ==========================================
+    public record ClienteRequest(String nombre, String telefono) {}
 
     public record ClienteResponse(
             Long id,
             String nombre,
             String telefono,
-            Long empresaId
+            Long empresaId,
+            long cantidadCompras,
+            BigDecimal totalComprado
     ) {}
 }
